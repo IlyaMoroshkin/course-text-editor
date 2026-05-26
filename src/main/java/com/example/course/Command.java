@@ -1,6 +1,2 @@
 package com.example.course;
-
-public interface Command {
-    void execute();
-    void undo();
-}
+public interface Command { void execute(); void undo(); }

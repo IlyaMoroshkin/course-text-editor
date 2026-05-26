@@ -3,19 +3,27 @@ package com.example.course;
 import javafx.animation.KeyFrame;
 import javafx.animation.Timeline;
 import javafx.application.Application;
+import javafx.application.Platform;
 import javafx.geometry.Insets;
 import javafx.scene.Scene;
 import javafx.scene.control.*;
 import javafx.scene.layout.*;
-import javafx.scene.paint.Color;
 import javafx.scene.web.HTMLEditor;
+import javafx.scene.web.WebView;
 import javafx.stage.FileChooser;
 import javafx.stage.Stage;
 import javafx.util.Duration;
 
+import java.io.File;
 import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 public class MainApp extends Application {
     private Document document;
@@ -24,6 +32,13 @@ public class MainApp extends Application {
     private HTMLEditor htmlEditor;
     private Label statusBar;
     private boolean spellCheckerEnabled = false;
+
+    private ContextMenu suggestionMenu;
+    private WebView editorWebView;
+
+    // Поля для умной проверки орфографии (Polling)
+    private String lastCheckedHtml = "";
+    private int idleTicks = 0;
 
     @Override
     public void start(Stage primaryStage) {
@@ -39,17 +54,36 @@ public class MainApp extends Application {
         htmlEditor.setHtmlText("<p>Введите текст здесь...</p>");
         VBox.setVgrow(htmlEditor, Priority.ALWAYS);
 
-        // Живая проверка с подчёркиванием
-        Timeline liveCheckTimer = new Timeline();
-        liveCheckTimer.setCycleCount(Timeline.INDEFINITE);
-        liveCheckTimer.getKeyFrames().add(
-                new KeyFrame(Duration.millis(600), e -> {
-                    String plainText = htmlToPlainText(htmlEditor.getHtmlText());
+        suggestionMenu = new ContextMenu();
+
+        // --- УМНЫЙ ОПРОС (POLLING) С ЗАДЕРЖКОЙ 1 СЕКУНДА ---
+        // Проверяем каждые 500мс, но запускаем проверку ТОЛЬКО если текст не менялся 1 сек (2 тика)
+        lastCheckedHtml = htmlEditor.getHtmlText();
+
+        Timeline pollTimer = new Timeline();
+        pollTimer.setCycleCount(Timeline.INDEFINITE);
+        pollTimer.getKeyFrames().add(new KeyFrame(Duration.millis(500), e -> {
+            String currentHtml = htmlEditor.getHtmlText();
+
+            // Если текст совпадает с тем, что был полсекунды назад
+            if (currentHtml.equals(lastCheckedHtml)) {
+                idleTicks++;
+                // Если текст не менялся 2 тика (1 сек) -> запускаем проверку
+                if (idleTicks >= 2) {
+                    String plainText = htmlToPlainText(currentHtml);
                     checkSpellingAndShowStatus(plainText);
                     highlightErrorsInEditor(plainText);
-                })
-        );
-        liveCheckTimer.play();
+                    // Обновляем эталон после внесения span-тегов, чтобы не зациклиться
+                    lastCheckedHtml = htmlEditor.getHtmlText();
+                    idleTicks = 0;
+                }
+            } else {
+                // Если текст изменился, запоминаем его и сбрасываем таймер
+                lastCheckedHtml = currentHtml;
+                idleTicks = 0;
+            }
+        }));
+        pollTimer.play();
 
         VBox root = createInterface();
         root.getChildren().add(statusBar);
@@ -61,45 +95,167 @@ public class MainApp extends Application {
         primaryStage.setMinHeight(450);
         primaryStage.setMaximized(true);
         primaryStage.show();
+
+        Platform.runLater(this::setupSuggestionContextMenu);
     }
 
-    private void highlightErrorsInEditor(String text) {
-        if (!spellCheckerEnabled || text.trim().isEmpty()) {
+    /**
+     * Настраивает контекстное меню «как в Word»: правый клик по слову показывает
+     * список похожих правильных слов, выбор заменяет ошибочное слово в тексте.
+     */
+    private void setupSuggestionContextMenu() {
+        editorWebView = (WebView) htmlEditor.lookup(".web-view");
+        if (editorWebView == null) {
+            // Скин ещё не готов — пробуем ещё раз чуть позже.
+            Platform.runLater(this::setupSuggestionContextMenu);
             return;
         }
+        editorWebView.setContextMenuEnabled(false);
+        editorWebView.setOnContextMenuRequested(ev -> {
+            suggestionMenu.hide();
+            suggestionMenu.getItems().clear();
+            final double x = ev.getX();
+            final double y = ev.getY();
+            String word = jsWordAt(x, y);
+            if (word != null) {
+                word = word.trim();
+            }
+            if (!spellCheckerEnabled || word == null || word.isEmpty()) {
+                ev.consume();
+                return;
+            }
+            if (spellChecker.isCorrect(word)) {
+                ev.consume();
+                return;
+            }
 
-        List<SpellError> errors = spellChecker.check(text);
-        if (errors.isEmpty()) {
+            MenuItem header = new MenuItem("Заменить «" + word + "» на:");
+            header.setDisable(true);
+            suggestionMenu.getItems().add(header);
+            suggestionMenu.getItems().add(new SeparatorMenuItem());
+
+            List<String> suggestions = spellChecker.suggest(word);
+            if (suggestions.isEmpty()) {
+                MenuItem none = new MenuItem("(нет подходящих вариантов)");
+                none.setDisable(true);
+                suggestionMenu.getItems().add(none);
+            } else {
+                for (String s : suggestions) {
+                    MenuItem item = new MenuItem(s);
+                    item.setStyle("-fx-font-weight: bold;");
+                    final String replacement = s;
+                    item.setOnAction(a -> applySuggestion(x, y, replacement));
+                    suggestionMenu.getItems().add(item);
+                }
+            }
+            suggestionMenu.show(editorWebView, ev.getScreenX(), ev.getScreenY());
+            ev.consume();
+        });
+    }
+
+    private void applySuggestion(double x, double y, String replacement) {
+        replaceWordViaJs(x, y, replacement);
+        String plainText = htmlToPlainText(htmlEditor.getHtmlText());
+        highlightErrorsInEditor(plainText);
+        checkSpellingAndShowStatus(plainText);
+        // Обновляем эталонный текст, чтобы таймер не триггерил перерисовку сразу же
+        lastCheckedHtml = htmlEditor.getHtmlText();
+    }
+
+    private String jsWordAt(double x, double y) {
+        String script =
+                "(function(){try{" +
+                        "var r=document.caretRangeFromPoint(" + (int) x + "," + (int) y + ");" +
+                        "if(!r)return '';var n=r.startContainer;if(n.nodeType!==3)return '';" +
+                        "var t=n.textContent,o=r.startOffset;var w=/[A-Za-z\\u0400-\\u04FF']/;" +
+                        "var s=o,e=o;while(s>0&&w.test(t.charAt(s-1)))s--;" +
+                        "while(e<t.length&&w.test(t.charAt(e)))e++;" +
+                        "return t.substring(s,e);}catch(err){return '';}})()";
+        try {
+            Object result = editorWebView.getEngine().executeScript(script);
+            return result == null ? "" : result.toString();
+        } catch (Exception ex) {
+            return "";
+        }
+    }
+
+    private void replaceWordViaJs(double x, double y, String replacement) {
+        String rep = "\"" + replacement.replace("\\", "\\\\").replace("\"", "\\\"") + "\"";
+        String script =
+                "(function(){try{" +
+                        "var r=document.caretRangeFromPoint(" + (int) x + "," + (int) y + ");" +
+                        "if(!r)return false;var n=r.startContainer;if(n.nodeType!==3)return false;" +
+                        "var t=n.textContent,o=r.startOffset;var w=/[A-Za-z\\u0400-\\u04FF']/;" +
+                        "var s=o,e=o;while(s>0&&w.test(t.charAt(s-1)))s--;" +
+                        "while(e<t.length&&w.test(t.charAt(e)))e++;" +
+                        "n.textContent=t.substring(0,s)+" + rep + "+t.substring(e);" +
+                        "return true;}catch(err){return false;}})()";
+        try {
+            editorWebView.getEngine().executeScript(script);
+        } catch (Exception ex) {
+            showError("Ошибка", "Не удалось заменить слово.");
+        }
+    }
+
+    /**
+     * Подсвечивает ошибки красным. Если исправлено вручную — убирает подсветку.
+     */
+    private void highlightErrorsInEditor(String plainText) {
+        if (!spellCheckerEnabled) {
             return;
         }
 
         String currentHtml = htmlEditor.getHtmlText();
-        String highlightedHtml = currentHtml;
 
-        // Просто заменяем каждое ошибочное слово
-        for (SpellError error : errors) {
-            String errorWord = error.word();
-            String highlightedWord = "<span style='text-decoration: underline; color: red;'>"
-                    + errorWord + "</span>";
+        // 1️⃣ Жёстко убираем ВСЕ старые подчёркивания (span class="spell-err")
+        String cleanedHtml = currentHtml.replaceAll("(?is)<span[^>]*class=['\"]spell-err['\"][^>]*>(.*?)</span>", "$1");
+        // На случай если HTMLEditor поменял порядок атрибутов
+        cleanedHtml = cleanedHtml.replaceAll("(?is)<span[^>]*class=['\"][^'\"]*spell-err[^'\"]*['\"][^>]*>(.*?)</span>", "$1");
 
-            // Экранируем спецсимволы для replaceFirst
-            highlightedHtml = highlightedHtml.replaceFirst(
-                    "\\b" + java.util.regex.Pattern.quote(errorWord) + "\\b",
-                    highlightedWord
-            );
+        // 2️ Если текста нет или ошибок нет -> применяем очищенный HTML
+        if (plainText.trim().isEmpty()) {
+            if (!cleanedHtml.equals(currentHtml)) htmlEditor.setHtmlText(cleanedHtml);
+            return;
         }
 
-        if (!highlightedHtml.equals(currentHtml)) {
-            htmlEditor.setHtmlText(highlightedHtml);
+        List<SpellError> errors = spellChecker.check(plainText);
+
+        if (errors.isEmpty()) {
+            // Если ошибок нет, убедимся, что в редакторе чистый текст
+            if (!cleanedHtml.equals(currentHtml)) {
+                htmlEditor.setHtmlText(cleanedHtml);
+            }
+            return;
+        }
+
+        // 3️ Если есть ошибки -> добавляем подчёркивания только к ним на базе очищенного текста
+        String resultHtml = cleanedHtml;
+        LinkedHashSet<String> errorWords = new LinkedHashSet<>();
+        for (SpellError err : errors) errorWords.add(err.word());
+
+        List<String> sortedWords = new ArrayList<>(errorWords);
+        sortedWords.sort((a, b) -> Integer.compare(b.length(), a.length())); // Сначала длинные слова
+
+        for (String w : sortedWords) {
+            String span = "<span class=\"spell-err\" style=\"text-decoration: underline; "
+                    + "text-decoration-color: red; text-decoration-style: wavy; color: red;\">" + w + "</span>";
+            String pattern = "(?<![\\p{L}])" + Pattern.quote(w) + "(?![\\p{L}])";
+            resultHtml = resultHtml.replaceAll(pattern, Matcher.quoteReplacement(span));
+        }
+
+        // 4️⃣ Обновляем редактор только если HTML реально изменился
+        if (!resultHtml.equals(currentHtml)) {
+            htmlEditor.setHtmlText(resultHtml);
+            htmlEditor.requestFocus(); // Возвращаем фокус
         }
     }
 
     private VBox createInterface() {
-        Button btnAdd = new Button(" Добавить в документ");
-        Button btnClear = new Button(" Очистить поле");
-        Button btnImage = new Button("🖼 Вставить изображение");
+        Button btnAdd = new Button("➕ Добавить в документ");
+        Button btnClear = new Button("🧹 Очистить поле");
+        Button btnImage = new Button(" Вставить изображение");
         Button btnUndo = new Button("↩ Отменить");
-        Button btnRedo = new Button(" Повторить");
+        Button btnRedo = new Button("↪ Повторить");
 
         btnAdd.setStyle("-fx-base: #28a745; -fx-text-fill: white; -fx-font-weight: bold;");
         btnUndo.setDisable(true);
@@ -113,6 +269,7 @@ public class MainApp extends Application {
                 htmlEditor.requestFocus();
                 showInfo("Успешно", "Текст сохранен в документ.");
                 checkSpellingAndShowStatus("");
+                lastCheckedHtml = htmlEditor.getHtmlText(); // Reset polling
             }
         });
 
@@ -120,40 +277,117 @@ public class MainApp extends Application {
             htmlEditor.setHtmlText("<p></p>");
             htmlEditor.requestFocus();
             checkSpellingAndShowStatus("");
+            lastCheckedHtml = htmlEditor.getHtmlText(); // Reset polling
         });
 
         btnImage.setOnAction(e -> {
             FileChooser fc = new FileChooser();
             fc.setTitle("Выберите изображение");
             fc.getExtensionFilters().add(new FileChooser.ExtensionFilter("Картинки", "*.png", "*.jpg", "*.jpeg"));
-            var file = fc.showOpenDialog(btnImage.getScene().getWindow());
+            File file = fc.showOpenDialog(btnImage.getScene().getWindow());
             if (file != null) {
-                try {
-                    history.execute(new InsertElementCommand(document, new ImageElement(file.toURI().toString())));
-                    showInfo("Успешно", "Изображение добавлено.");
-                } catch (Exception ex) {
-                    showError("Ошибка", "Не удалось загрузить картинку.");
-                }
+                openInPaintAndInsert(file);
             }
         });
 
-        btnUndo.setOnAction(e -> { history.undo(); updateButtons(btnUndo, btnRedo); });
-        btnRedo.setOnAction(e -> { history.redo(); updateButtons(btnUndo, btnRedo); });
+        btnUndo.setOnAction(e -> {
+            history.undo();
+            updateButtons(btnUndo, btnRedo);
+            lastCheckedHtml = htmlEditor.getHtmlText();
+        });
 
-        document.getElements().addListener((javafx.collections.ListChangeListener<DocumentElement>) c ->
-                updateButtons(btnUndo, btnRedo)
-        );
+        btnRedo.setOnAction(e -> {
+            history.redo();
+            updateButtons(btnUndo, btnRedo);
+            lastCheckedHtml = htmlEditor.getHtmlText();
+        });
+
+        document.getElements().addListener((javafx.collections.ListChangeListener<DocumentElement>) c -> {
+            updateButtons(btnUndo, btnRedo);
+            // При изменении модели (Undo/Redo) обновляем эталон, чтобы таймер знал
+            lastCheckedHtml = htmlEditor.getHtmlText();
+        });
 
         HBox row1 = new HBox(10, btnAdd, btnClear, btnImage);
         HBox row2 = new HBox(10, btnUndo, btnRedo);
 
         VBox layout = new VBox(10,
-                new Label("📝 Ввод текста (ошибки подчёркиваются красным):"),
+                new Label("📝 Ввод текста (ошибки подчёркиваются красным; правый клик по слову — варианты замены):"),
                 htmlEditor,
                 row1, row2
         );
         layout.setPadding(new Insets(10));
         return layout;
+    }
+
+    /**
+     * Открывает изображение в Paint для изменения размера.
+     */
+    private void openInPaintAndInsert(File source) {
+        try {
+            String name = source.getName();
+            String ext = name.contains(".") ? name.substring(name.lastIndexOf('.')) : ".png";
+            Path tempCopy = Files.createTempFile("doc_img_", ext);
+            Files.copy(source.toPath(), tempCopy, StandardCopyOption.REPLACE_EXISTING);
+
+            showInfo("Откроется Paint",
+                    "Сейчас откроется программа Paint для изменения размера рисунка.\n"
+                            + "1. Нажмите «Изменить размер» и задайте нужный размер.\n"
+                            + "2. Сохраните файл сочетанием клавиш Ctrl+S.\n"
+                            + "3. Закройте окно Paint.\n"
+                            + "После закрытия Paint изображение будет добавлено в документ.");
+
+            Thread worker = new Thread(() -> {
+                try {
+                    // Используем полный путь к Paint (версия из Microsoft Store)
+                    String paintPath = "C:\\Users\\Илюша\\AppData\\Local\\Microsoft\\WindowsApps\\Microsoft.Paint_8wekyb3d8bbwe\\mspaint.exe";
+
+                    ProcessBuilder pb = new ProcessBuilder(paintPath, tempCopy.toAbsolutePath().toString());
+                    Process process = pb.start();
+                    process.waitFor();
+
+                    Platform.runLater(() -> {
+                        try {
+                            String imagePath = tempCopy.toAbsolutePath().toString();
+                            // Преобразуем путь в URL формат для HTML (file:///C:/...)
+                            String htmlImagePath = imagePath.replace("\\", "/");
+                            String imgTag = "<img src=\"file:///" + htmlImagePath + "\" style=\"max-width: 100%; height: auto; margin: 10px 0;\" />";
+
+                            String currentHtml = htmlEditor.getHtmlText();
+                            if (currentHtml.contains("Введите текст здесь")) {
+                                htmlEditor.setHtmlText(imgTag);
+                            } else {
+                                htmlEditor.setHtmlText(currentHtml + "<p>" + imgTag + "</p>");
+                            }
+
+                            // Также сохраняем в модель данных
+                            ImageElement element = new ImageElement(imagePath);
+                            history.execute(new InsertElementCommand(document, element));
+
+                            showInfo("Успешно", String.format(
+                                    "Изображение вставлено в документ.%nРазмер: %.0f × %.0f px.",
+                                    element.getWidth(), element.getHeight()));
+
+                            lastCheckedHtml = htmlEditor.getHtmlText(); // Update polling baseline
+
+                        } catch (Exception ex) {
+                            showError("Ошибка", "Не удалось вставить изображение:\n" + ex.getMessage());
+                            ex.printStackTrace();
+                        }
+                    });
+                } catch (IOException ioe) {
+                    Platform.runLater(() -> showError("Ошибка Paint",
+                            "Не удалось запустить Paint.\nПроверьте путь к mspaint.exe.\n" + ioe.getMessage()));
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+            worker.setDaemon(true);
+            worker.start();
+
+        } catch (IOException e) {
+            showError("Ошибка", "Не удалось подготовить файл изображения для Paint.");
+        }
     }
 
     private String htmlToPlainText(String html) {
@@ -199,7 +433,7 @@ public class MainApp extends Application {
                 errorList.append("и ещё ").append(errors.size() - 3).append(" ");
             }
 
-            statusBar.setText("⚠ Ошибки: " + errorList.toString().trim() + " | Элементов: " + count);
+            statusBar.setText("⚠ Ошибки (правый клик для замены): " + errorList.toString().trim() + " | Элементов: " + count);
             statusBar.setStyle("-fx-text-fill: #dc3545; -fx-font-weight: bold; -fx-background-color: #f8d7da; -fx-padding: 8px;");
         }
     }
@@ -207,6 +441,7 @@ public class MainApp extends Application {
     private void showError(String title, String msg) {
         new Alert(Alert.AlertType.ERROR, msg) {{ setTitle(title); setHeaderText(null); }}.showAndWait();
     }
+
     private void showInfo(String title, String msg) {
         new Alert(Alert.AlertType.INFORMATION, msg) {{ setTitle(title); setHeaderText(null); }}.showAndWait();
     }
@@ -214,29 +449,23 @@ public class MainApp extends Application {
     private SpellChecker createSpellChecker() {
         Path dictPath = Path.of("dict.txt");
         if (!dictPath.toFile().exists()) {
-            System.err.println("❌ ОШИБКА: Файл dict.txt НЕ НАЙДЕН!");
-            System.err.println("Создайте файл dict.txt в корне проекта (рядом с pom.xml)");
             spellCheckerEnabled = false;
-            return text -> List.of();
+            return new SpellChecker() {
+                @Override public List<SpellError> check(String text) { return List.of(); }
+            };
         }
 
         try {
             DictionarySpellChecker checker = new DictionarySpellChecker(dictPath);
             int size = checker.getDictionarySize();
             System.out.println("✅ Словарь успешно загружен! Слов в базе: " + size);
-
-            if (size == 0) {
-                System.err.println("⚠ ВНИМАНИЕ: Словарь пустой! Добавьте слова в dict.txt");
-                spellCheckerEnabled = false;
-            } else {
-                spellCheckerEnabled = true;
-            }
-
+            spellCheckerEnabled = size > 0;
             return checker;
         } catch (IOException e) {
-            System.err.println("❌ Ошибка чтения словаря: " + e.getMessage());
             spellCheckerEnabled = false;
-            return text -> List.of();
+            return new SpellChecker() {
+                @Override public List<SpellError> check(String text) { return List.of(); }
+            };
         }
     }
 

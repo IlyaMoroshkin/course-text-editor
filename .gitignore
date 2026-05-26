@@ -1,27 +1,7 @@
-# Java / Maven
 target/
-*.class
-*.jar
-*.war
-*.ear
-*.iml
-*.log
-
-# IntelliJ IDEA
 .idea/
-*.iws
-*.ipr
-out/
-
-# Maven wrapper
+*.iml
 .mvn/
+mvnw
 mvnw.cmd
-
-# OS
-.DS_Store
-Thumbs.db
-
-# Системные файлы (не коммитить!)
-*.swp
-*.swo
-*~
+*.class
